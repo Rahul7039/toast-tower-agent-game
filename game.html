@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Toast Tower — stack the toast, don't topple it!</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #ffe9b8; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+'use strict';
+// TOAST TOWER — a tiny stacking game.
+// Toast slices swing across the top of the screen. Press SPACE (or tap) to
+// drop the slice onto the tower. Stack as high as you can. A bad drop
+// topples the whole tower and the game ends. Perfect drops earn bonus points.
+const cv = document.getElementById('c');
+// Recording mode: ?scale=0.5 renders the same game at half resolution so
+// headless capture stays fast; the video upscales it back to 1080x1920.
+const SCALE = Math.max(0.25, Math.min(1, parseFloat(new URLSearchParams(location.search).get('scale') || '1')));
+cv.width = 1080 * SCALE;
+cv.height = 1920 * SCALE;
+const ctx = cv.getContext('2d');
+const W = 1080, H = 1920;
+const TABLE_Y = 1700;          // world y of the table top
+const SLICE_W = 320, SLICE_H = 66;
+const GRAVITY = 5200;          // px/s^2 while a slice falls
+
+let state = 'ready';           // 'ready' | 'playing' | 'over'
+let tower = [];                // stacked slices: {x, y, rot}
+let slice = null;              // the slice currently swinging / falling
+let swingT = 0, swingAmp = 250, swingSpeed = 1.25;
+let score = 0, best = 0, combo = 0;
+let popups = [];               // floating score texts: {x, y, text, t, color}
+let wobble = 0;                // tower tilt, decays to 0
+let camY = 0;                  // camera follows the tower upward
+let toppleT = 0;               // game-over topple animation clock
+let last = performance.now();
+let held = false;              // when true, rAF idles: the game only moves via step()
+
+function reset() {
+  tower = [{ x: W / 2, y: TABLE_Y - SLICE_H / 2, rot: 0 }];
+  slice = null;
+  score = 0; combo = 0; popups = [];
+  wobble = 0; camY = 0; toppleT = 0;
+  swingT = 0; swingAmp = 250; swingSpeed = 1.25;
+}
+
+function spawnSlice() {
+  // Spawn near the top of the screen, always well above the tower top.
+  const y = Math.min(camY + 150, towerTop().y - 500);
+  slice = {
+    x: W / 2, y: y, vy: 0,
+    falling: false, rot: 0, vx: 0, gone: false
+  };
+}
+
+function startGame() {
+  reset();
+  state = 'playing';
+  spawnSlice();
+}
+
+function towerTop() { return tower[tower.length - 1]; }
+
+function drop() {
+  if (state === 'ready') { startGame(); return; }
+  if (state === 'over') { startGame(); return; }
+  if (!slice || slice.falling) return;
+  slice.falling = true;
+  slice.vy = 0;
+}
+
+function landSlice() {
+  const top = towerTop();
+  const off = slice.x - top.x;
+  if (Math.abs(off) > SLICE_W * 0.52) {
+    // Missed the tower: the slice slides off and everything topples.
+    slice.vx = Math.sign(off) * 420;
+    slice.gone = true;
+    state = 'over';
+    toppleT = 0;
+    best = Math.max(best, score);
+    popups.push({ x: W / 2, y: 700, text: 'TOPPLED!', t: 0, color: '#e33' });
+    return;
+  }
+  const perfect = Math.abs(off) < 16;
+  tower.push({ x: slice.x, y: top.y - SLICE_H, rot: 0 });
+  score += perfect ? 3 : 1;
+  combo = perfect ? combo + 1 : 0;
+  wobble = off * 0.004;
+  popups.push({
+    x: slice.x, y: top.y - SLICE_H - 40,
+    text: perfect ? 'PERFECT! +' + 3 : '+1',
+    t: 0, color: perfect ? '#ff8c00' : '#5a3d00'
+  });
+  // The tower grows: raise the difficulty and follow it with the camera.
+  swingAmp = Math.min(250 + score * 4, 330);
+  swingSpeed = Math.min(1.25 + score * 0.02, 1.8);
+  const topY = towerTop().y - SLICE_H / 2;
+  // Follow the tower upward once its top would rise above screen y 980:
+  // camY goes negative so the tower top holds at 980 and the table slides
+  // down off the bottom. (camY must never go positive: that would lift the
+  // spawn point below the landing plane and make slices land instantly.)
+  camY = Math.min(0, topY - 980);
+  spawnSlice();
+}
+
+function update(dt) {
+  if (state === 'playing' && slice) {
+    if (!slice.falling) {
+      swingT += dt * swingSpeed;
+      slice.x = W / 2 + Math.sin(swingT) * swingAmp;
+      slice.y = camY + 150;
+    } else {
+      slice.vy += GRAVITY * dt;
+      slice.y += slice.vy * dt;
+      const top = towerTop();
+      const landY = top.y - SLICE_H / 2 - SLICE_H / 2;
+      if (slice.y >= landY) {
+        slice.y = landY;
+        landSlice();
+      }
+    }
+  }
+  if (state === 'over') {
+    toppleT += dt;
+    if (slice && slice.gone) {
+      slice.x += slice.vx * dt;
+      slice.y += 900 * dt;
+      slice.rot += dt * 3;
+    }
+    // The tower leans and slides apart as it topples.
+    for (let i = 1; i < tower.length; i++) {
+      tower[i].rot += dt * (0.25 + i * 0.02) * (i % 2 ? 1 : -1);
+    }
+  }
+  wobble *= Math.pow(0.02, dt); // ease the tilt back to straight
+  for (const p of popups) p.t += dt;
+  popups = popups.filter(p => p.t < 1.1);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawToast(x, y, rot, worried) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  // crust
+  ctx.fillStyle = '#d98a2b';
+  roundRect(-SLICE_W / 2, -SLICE_H / 2, SLICE_W, SLICE_H, 26);
+  ctx.fill();
+  // soft middle
+  ctx.fillStyle = '#ffe6a8';
+  roundRect(-SLICE_W / 2 + 16, -SLICE_H / 2 + 12, SLICE_W - 32, SLICE_H - 24, 18);
+  ctx.fill();
+  // face
+  ctx.fillStyle = '#5a3d00';
+  const eyeY = -6, eyeDX = 52;
+  if (worried) {
+    ctx.beginPath(); ctx.arc(-eyeDX, eyeY, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(eyeDX, eyeY, 13, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.arc(-eyeDX, eyeY, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(eyeDX, eyeY, 9, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.strokeStyle = '#5a3d00';
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(0, 6, 26, 0.15 * Math.PI, 0.85 * Math.PI);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBackground() {
+  // warm kitchen wall
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#fff3c4');
+  g.addColorStop(0.6, '#ffd98a');
+  g.addColorStop(1, '#ffc46b');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // sun through the window
+  ctx.fillStyle = '#fff8dc';
+  roundRect(70, 90, 420, 380, 30); ctx.fill();
+  ctx.fillStyle = '#bfe8ff';
+  roundRect(90, 110, 380, 340, 22); ctx.fill();
+  ctx.fillStyle = '#ffd94d';
+  ctx.beginPath(); ctx.arc(280, 240, 72, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(170, 380, 46, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(400, 400, 56, 0, Math.PI * 2); ctx.fill();
+  // bunting
+  const cols = ['#ff5d8f', '#4dc3ff', '#ffd94d', '#7be382', '#c58cff'];
+  for (let i = 0; i < 9; i++) {
+    const x = 60 + i * 110, y = 540 + Math.sin(i * 0.9) * 26;
+    ctx.fillStyle = cols[i % cols.length];
+    ctx.beginPath();
+    ctx.moveTo(x - 34, y - 18); ctx.lineTo(x + 34, y - 18); ctx.lineTo(x, y + 42);
+    ctx.closePath(); ctx.fill();
+  }
+  // table
+  ctx.fillStyle = '#c98d5a';
+  ctx.fillRect(0, TABLE_Y - camY, W, H - (TABLE_Y - camY));
+  ctx.fillStyle = '#a96f3e';
+  ctx.fillRect(0, TABLE_Y - camY, W, 18);
+  // plate under the tower
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.ellipse(W / 2, TABLE_Y - camY + 26, 250, 34, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#e8e8e8';
+  ctx.beginPath();
+  ctx.ellipse(W / 2, TABLE_Y - camY + 22, 190, 24, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  ctx.save();
+  ctx.translate(0, -camY);
+  drawBackground();
+  // tower (bottom slice is the plate slice: draw it as toast too)
+  for (let i = 0; i < tower.length; i++) {
+    const s = tower[i];
+    const lean = wobble * (i / Math.max(1, tower.length)) * 2.2 + (s.rot || 0);
+    drawToast(s.x, s.y, lean, Math.abs(wobble) > 0.05 && i === tower.length - 1);
+  }
+  // the swinging / falling slice
+  if (slice && state !== 'over') {
+    drawToast(slice.x, slice.y, 0, false);
+    // drop guide
+    ctx.strokeStyle = 'rgba(90,61,0,0.35)';
+    ctx.setLineDash([14, 14]);
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(slice.x, slice.y + SLICE_H / 2 + 12);
+    ctx.lineTo(slice.x, towerTop().y - SLICE_H / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  if (slice && slice.gone) drawToast(slice.x, slice.y, slice.rot, true);
+  ctx.restore();
+
+  // popups (screen space)
+  ctx.textAlign = 'center';
+  for (const p of popups) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / 1.1);
+    ctx.font = 'bold 64px sans-serif';
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, p.x, p.y - camY - p.t * 90);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(90,61,0,0.85)';
+  ctx.font = 'bold 72px sans-serif';
+  ctx.fillText('SCORE ' + score, 56, 118);
+  ctx.font = 'bold 40px sans-serif';
+  ctx.fillStyle = 'rgba(90,61,0,0.6)';
+  ctx.fillText('BEST ' + best + '   •   ' + tower.length + ' SLICES HIGH', 56, 178);
+  if (combo >= 2) {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#ff8c00';
+    ctx.font = 'bold 56px sans-serif';
+    ctx.fillText('COMBO x' + combo, W - 56, 118);
+  }
+
+  if (state === 'ready') {
+    ctx.fillStyle = 'rgba(60,30,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff3c4';
+    ctx.font = 'bold 150px sans-serif';
+    ctx.fillText('TOAST', W / 2, 760);
+    ctx.fillText('TOWER', W / 2, 920);
+    ctx.font = 'bold 52px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Stack the toast. Don\'t topple it!', W / 2, 1030);
+    ctx.font = 'bold 58px sans-serif';
+    ctx.fillStyle = '#ffd94d';
+    ctx.fillText('SPACE / TAP to drop a slice', W / 2, 1180);
+    ctx.font = '44px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Perfect drops earn +3  •  One miss ends the run', W / 2, 1260);
+  }
+
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(60,30,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff3c4';
+    ctx.font = 'bold 120px sans-serif';
+    ctx.fillText('TOPPLED!', W / 2, 780);
+    ctx.font = 'bold 90px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('SCORE  ' + score, W / 2, 950);
+    ctx.font = 'bold 52px sans-serif';
+    ctx.fillStyle = '#ffd94d';
+    ctx.fillText(score >= best && score > 0 ? 'NEW BEST!' : 'BEST  ' + best, W / 2, 1050);
+    ctx.font = 'bold 54px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('SPACE / TAP to play again', W / 2, 1200);
+  }
+  ctx.restore(); // balances the scale save at the top of draw()
+}
+
+function frame(now) {
+  if (held) { last = now; requestAnimationFrame(frame); return; }
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// Autopilot hook (used only to record real gameplay footage): the game
+// itself is fully playable by a human with SPACE / tap.
+window.__TOAST = {
+  get state() { return state; },
+  get score() { return score; },
+  get sliceFalling() { return slice ? slice.falling : false; },
+  get dx() {
+    if (!slice || state !== 'playing') return 9999;
+    return slice.x - towerTop().x;
+  },
+  // Stepped-play hook (used only to record real gameplay footage at a fixed
+  // frame rate: hold the live loop, then advance the game one step at a time).
+  set hold(v) { held = !!v; },
+  step(dt) { update(dt); draw(); }
+};
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowDown') { e.preventDefault(); drop(); }
+  if (e.code === 'KeyR' && state === 'over') startGame();
+});
+cv.addEventListener('pointerdown', e => { e.preventDefault(); drop(); });
+
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
